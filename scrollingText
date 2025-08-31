@@ -1,0 +1,460 @@
+#include <ESP8266WiFi.h>
+#include <WiFiManager.h>
+#include <MD_Parola.h>
+#include <MD_MAX72xx.h>
+#include <SPI.h>
+
+// Turn on debug statements to the serial output
+#define  DEBUG  0
+
+#if  DEBUG
+#define PRINT(s, x) { Serial.print(F(s)); Serial.print(x); }
+#define PRINTS(x) Serial.print(F(x))
+#define PRINTX(x) Serial.println(x, HEX)
+#else
+#define PRINT(s, x)
+#define PRINTS(x)
+#define PRINTX(x)
+#endif
+
+#define HARDWARE_TYPE MD_MAX72XX::FC16_HW
+#define MAX_DEVICES 12
+
+#define CLK_PIN   D5 // or SCK
+#define DATA_PIN  D7 // or MOSI
+#define CS_PIN    D8 // or SS
+
+// HARDWARE SPI
+MD_Parola P = MD_Parola(HARDWARE_TYPE, CS_PIN, MAX_DEVICES);
+
+// WiFi Server object and parameters
+WiFiServer server(80);
+
+// parametrii pentru scrolling
+uint8_t frameDelay = 25;  // default frame delay value
+textEffect_t	scrollEffect = PA_SCROLL_LEFT;
+
+// Global message buffers shared by Wifi and Scrolling functions
+#define BUF_SIZE  512
+char curMessage[BUF_SIZE];
+char newMessage[BUF_SIZE];
+bool newMessageAvailable = false;
+
+const int analogInputPin = A0;
+int sensorValue = 0;
+float voltage = 0.0;
+
+const char WebResponse[] = "HTTP/1.1 200 OK\nContent-Type: text/html\n\n";
+// pagina web cu html si css si putin js
+const char WebPage[] =
+"<!DOCTYPE html>" \
+"<html>" \
+  "<head>" \
+    "<meta charset=\"UTF-8\">" \
+    "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">" \
+    "<title>Licenta 2023-2024</title>" \
+    "<style>" \
+      "body {" \
+          "font-family: 'Arial', sans-serif;" \
+          "background-color: #f0f0f0;" \
+          "margin: 20px;" \
+          "padding: 20px;" \
+      "}" \
+      
+      "div {" \
+        "display: flex;" \
+        "justify-content: space-between;" \
+      "}" \
+
+      "form {" \
+          "background-color: #fff;" \
+          "padding: 15px;" \
+          "border-radius: 5px;" \
+          "box-shadow: 0 0 10px rgba(0, 0, 0, 0.1);" \
+      "}" \
+
+      "label {" \
+          "display: block;" \
+          "margin-bottom: 10px;" \
+      "}" \
+
+      "input[type=\"text\"]," \
+      "input[type=\"range\"] {" \
+          "width: 100%;" \
+          "padding: 8px;" \
+          "margin: 5px 0 15px;" \
+          "box-sizing: border-box;" \
+      "}" \
+
+      "input[type=\"radio\"] {" \
+          "margin-right: 5px;" \
+      "}" \
+
+      "input[type=\"submit\"] {" \
+          "background-color: #4caf50;" \
+          "color: #fff;" \
+          "padding: 10px 15px;" \
+          "border: none;" \
+          "border-radius: 5px;" \
+          "cursor: pointer;" \
+      "}" \
+
+      "input[type=\"submit\"]:hover {" \
+          "background-color: #45a049;" \
+      "}" \
+    "</style>" \
+    "<script>" \
+      "strLine = \"\";" \
+
+      "function SendData()" \
+      "{" \
+      "  nocache = \"/&nocache=\" + Math.random() * 1000000;" \
+      "  var request = new XMLHttpRequest();" \
+      "  strLine = \"&MSG=\" + document.getElementById(\"data_form\").Message.value;" \
+      "  strLine = strLine + \"/&SD=\" + document.getElementById(\"data_form\").ScrollType.value;" \
+      "  strLine = strLine + \"/&I=\" + document.getElementById(\"data_form\").Invert.value;" \
+      "  strLine = strLine + \"/&SP=\" + document.getElementById(\"data_form\").Speed.value;" \
+      "  request.open(\"GET\", strLine + nocache, false);" \
+      "  request.send(null);" \
+      "}" \
+    
+    "</script>" \
+  "</head>" \
+
+  "<body>" \
+    "<h1 style=\"text-align:center\"><b>Dispozitiv controlat de la distanță pentru afișarea unui text</b></h1>" \
+
+    "<form id=\"data_form\" name=\"frmText\">" \
+    "<label>Mesaj:<br><input type=\"text\" name=\"Message\" maxlength=\"255\"></label>" \
+    "<input type = \"radio\" name = \"Invert\" value = \"0\" checked> Normal" \
+    "<br>" \
+    "<input type = \"radio\" name = \"ScrollType\" value = \"L\" checked> Stânga" \
+    "<input type = \"radio\" name = \"ScrollType\" value = \"R\"> Dreapta" \
+    "<input type = \"radio\" name = \"ScrollType\" value = \"S\"> Static" \
+    "<input type = \"radio\" name = \"ScrollType\" value = \"B\"> Nivel baterie" \
+    "<br><br>" \
+    "<label>Viteză:</label><input type=\"range\" name=\"Speed\"min=\"10\" max=\"200\">"\
+    "<div>"
+      "<div>Rapid</div>"
+      "<div>Lent</div>"
+    "</div>"
+    "</form>" \
+    "<br>" \
+    "<input type=\"submit\" value=\"Trimitere\" onclick=\"SendData()\">" \
+  "</body>" \
+"</html>";
+
+const char *err2Str(wl_status_t code)
+{
+  switch (code)
+  {
+  case WL_IDLE_STATUS:    return("IDLE");           break; // WiFi is in process of changing between statuses
+  case WL_NO_SSID_AVAIL:  return("NO_SSID_AVAIL");  break; // case configured SSID cannot be reached
+  case WL_CONNECTED:      return("CONNECTED");      break; // successful connection is established
+  case WL_CONNECT_FAILED: return("CONNECT_FAILED"); break; // password is incorrect
+  case WL_DISCONNECTED:   return("CONNECT_FAILED"); break; // module is not configured in station mode
+  default: return("??");
+  }
+}
+
+uint8_t htoi(char c)
+{
+  c = toupper(c);
+  if ((c >= '0') && (c <= '9')) return(c - '0');
+  if ((c >= 'A') && (c <= 'F')) return(c - 'A' + 0xa);
+  return(0);
+}
+
+void getData(char *szMesg, uint16_t len)
+// mesajul poate contine:
+// New text (/&MSG=)
+// Scroll direction (/&SD=)
+// Invert (/&I=)
+// Speed (/&SP=)
+{
+  char *pStart, *pEnd;      // pointer de la inceput pana la sfarsitul textului
+  // verificam mesajul
+  pStart = strstr(szMesg, "/&MSG=");
+  if (pStart != NULL)
+  {
+    char *psz = newMessage;
+
+    pStart += 6;  // delay intre mesaje
+    pEnd = strstr(pStart, "/&");
+
+    if (pEnd != NULL)
+    {
+      while (pStart != pEnd)
+      {
+        if ((*pStart == '%') && isxdigit(*(pStart + 1)))
+        {
+          // replace %xx hex code with the ASCII character
+          char c = 0;
+          pStart++;
+          c += (htoi(*pStart++) << 4);
+          c += htoi(*pStart++);
+          *psz++ = c;
+        }
+        else
+          *psz++ = *pStart++;
+      }
+
+      *psz = '\0'; // s a termninat stringul
+      newMessageAvailable = (strlen(newMessage) != 0);
+      PRINT("\nNew Msg: ", newMessage);
+    }
+  }
+
+  // directia de scroll
+  pStart = strstr(szMesg, "/&SD=");
+  if (pStart != NULL)
+  {
+    pStart += 5;  // delay de start intre mesaje
+
+    PRINT("\nScroll direction: ", *pStart);
+    P.displayReset();
+    switch(*pStart)
+    {
+      case 'R':
+        scrollEffect = PA_SCROLL_RIGHT;
+        break;
+
+      case 'L':
+        scrollEffect = PA_SCROLL_LEFT;
+        break;
+
+      case 'S':
+        if(strlen(newMessage) > 21)
+        {
+          P.print("MSG too long");
+          delay(3000);
+          scrollEffect = PA_SCROLL_LEFT;
+          P.displayScroll(newMessage, PA_CENTER, scrollEffect, frameDelay);
+        }
+        else
+        {
+          scrollEffect = PA_NO_EFFECT;
+          P.displayScroll(newMessage, PA_CENTER, scrollEffect, frameDelay);
+        }
+        break;
+
+      case 'B':
+        sensorValue = analogRead(analogInputPin);
+        // Convertesc din analog in digital tensiunea
+        voltage = sensorValue * (4.51 / 1023.0) * 3; 
+        Serial.println(voltage);
+        // afisez pe display tensiunea
+        displayVoltage(voltage);
+        break;
+
+      default:
+        break;
+    }
+
+    P.setTextEffect(scrollEffect, scrollEffect);
+    P.displayReset();
+  }
+
+  // check invert
+  pStart = strstr(szMesg, "/&I=");
+  if (pStart != NULL)
+  {
+    pStart += 4;  // delay de start intre mesaje
+
+    PRINT("\nInvert mode: ", *pStart);
+    P.setInvert(*pStart == '1');
+  }
+
+  // viteza
+  pStart = strstr(szMesg, "/&SP=");
+  if (pStart != NULL)
+  {
+    pStart += 5;  // delay de start intre mesaje
+
+    int16_t speed = atoi(pStart);
+    PRINT("\nSpeed: ", P.getSpeed());
+    P.setSpeed(speed);
+    frameDelay = speed;
+  }
+}
+
+void displayVoltage(float voltage) 
+{
+  if(voltage > 11.5)
+  {
+    P.print("100%");
+  }
+  else if(voltage < 11.5 && voltage > 11)
+  {
+    P.print("90%");
+  }
+  else if(voltage < 11 && voltage > 10.5)
+  {
+    P.print("80%");
+  }
+  else if(voltage < 10.5 && voltage > 10)
+  {
+    P.print("70%");
+  }
+  else if(voltage < 10 && voltage > 9.5)
+  {
+    P.print("60%");
+  }
+  else if(voltage < 9.5 && voltage > 9)
+  {
+    P.print("50%");
+  }
+  else if(voltage < 9 && voltage > 8.5)
+  {
+    P.print("40%");
+  }
+  else if(voltage < 8.5 && voltage > 8)
+  {
+    P.print("30%");
+  }
+  else if(voltage < 8 && voltage > 7.5)
+  {
+    P.print("20%");
+  }
+  else if(voltage < 7.5 && voltage > 7)
+  {
+    P.print("10%");
+  }
+  else if(voltage < 7)
+  {
+    P.print("0%");
+  }
+
+  delay(5000);
+  P.displayScroll(newMessage, PA_CENTER, scrollEffect, frameDelay);
+}
+
+void handleWiFi(void)
+{
+  static enum { S_IDLE, S_WAIT_CONN, S_READ, S_EXTRACT, S_RESPONSE, S_DISCONN } state = S_IDLE;
+  static char szBuf[1024];
+  static uint16_t idxBuf = 0;
+  static WiFiClient client;
+  static uint32_t timeStart;
+
+  switch (state)
+  {
+  case S_IDLE:   // initializare
+    PRINTS("\nS_IDLE");
+    idxBuf = 0;
+    state = S_WAIT_CONN;
+    break;
+
+  case S_WAIT_CONN:   // asteptam conexiunea
+  {
+    client = server.available();
+    if (!client) break;
+    if (!client.connected()) break;
+
+#if DEBUG
+    char szTxt[30];
+    sprintf(szTxt, "%03d:%03d:%03d:%03d", client.remoteIP()[0], client.remoteIP()[1], client.remoteIP()[2], client.remoteIP()[3]);
+    PRINT("\nNew client @ ", szTxt);
+#endif
+
+    timeStart = millis();
+    state = S_READ;
+  }
+  break;
+
+  case S_READ: // luam prima linie de data
+    PRINTS("\nS_READ ");
+
+    while (client.available())
+    {
+      char c = client.read();
+
+      if ((c == '\r') || (c == '\n'))
+      {
+        szBuf[idxBuf] = '\0';
+        client.flush();
+        PRINT("\nRecv: ", szBuf);
+        state = S_EXTRACT;
+      }
+      else
+        szBuf[idxBuf++] = (char)c;
+    }
+    if (millis() - timeStart > 1000)
+    {
+      PRINTS("\nWait timeout");
+      state = S_DISCONN;
+    }
+    break;
+
+  case S_EXTRACT: // scoatem data
+    PRINTS("\nS_EXTRACT");
+
+    // mesajul ca string
+    getData(szBuf, BUF_SIZE);
+    state = S_RESPONSE;
+    break;
+
+  case S_RESPONSE: // trimiti raspunsul la client
+    PRINTS("\nS_RESPONSE");
+    // return raspunsul in pagina web
+    client.print(WebResponse);
+    client.print(WebPage);
+    state = S_DISCONN;
+    break;
+
+  case S_DISCONN: // deconectam clientul
+    PRINTS("\nS_DISCONN");
+    client.flush();
+    client.stop();
+    state = S_IDLE;
+    break;
+
+  default:  state = S_IDLE;
+  }
+}
+
+void setup()
+{
+  Serial.begin(9600);
+
+  P.begin();
+  P.displayClear();
+  P.displaySuspend(false);
+
+  P.displayScroll(curMessage, PA_LEFT, scrollEffect, frameDelay);
+
+  curMessage[0] = newMessage[0] = '\0';
+
+  WiFiManager wifiManager;
+  wifiManager.autoConnect("Licenta 2024");
+
+  while (WiFi.status() != WL_CONNECTED)
+  {
+    PRINT("\n", err2Str(WiFi.status()));
+    delay(500);
+  }
+  PRINTS("\nWiFi connected");
+
+  // pornim serverul
+  server.begin();
+  PRINTS("\nServer started");
+
+  // primul mesaj cu IP
+  sprintf(curMessage, "%03d:%03d:%03d:%03d", WiFi.localIP()[0], WiFi.localIP()[1], WiFi.localIP()[2], WiFi.localIP()[3]);
+  PRINT("\nAssigned IP ", curMessage);
+}
+
+void loop()
+{
+  handleWiFi();
+
+  if (P.displayAnimate())
+  {
+    if (newMessageAvailable)
+    {
+      strcpy(curMessage, newMessage);
+      newMessageAvailable = false;
+    }
+    P.displayReset();
+  }
+}
